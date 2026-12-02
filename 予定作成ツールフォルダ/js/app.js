@@ -656,32 +656,222 @@ let internalIdCounter = 0;
             return { text: outputText, filename: filename };
         }
 
-        function executeExport() {
+        // URL短縮は入力中の値を変更せず、コピー・保存用テキストだけを書き換える。
+        // API: https://www.is.gd/apishorteningreference.php
+        const SHORT_URL_CACHE_KEY = 'schedule-short-url-cache-v1';
+        const SHORT_URL_CONSENT_KEY = 'schedule-short-url-consent-v1';
+        const SHORT_URL_TIMEOUT_MS = 5000;
+        const shortUrlCache = loadShortUrlCache();
+        let exportInProgress = false;
+
+        function loadShortUrlCache() {
+            try {
+                const saved = JSON.parse(localStorage.getItem(SHORT_URL_CACHE_KEY) || '{}');
+                return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+            } catch (_) {
+                return {};
+            }
+        }
+
+        function cacheShortUrl(originalUrl, shortUrl) {
+            shortUrlCache[originalUrl] = shortUrl;
+            const keys = Object.keys(shortUrlCache);
+            // キャッシュを無制限に増やさない（最大200件）。
+            while (keys.length > 200) {
+                delete shortUrlCache[keys.shift()];
+            }
+            try {
+                localStorage.setItem(SHORT_URL_CACHE_KEY, JSON.stringify(shortUrlCache));
+            } catch (_) { /* 保存不可の場合でも今回の出力は続行 */ }
+        }
+
+        function setExportStatus(message) {
+            const element = document.getElementById('exportStatus');
+            if (!element) return;
+            element.textContent = message;
+            element.hidden = !message;
+        }
+
+        function isShortenableUrl(raw) {
+            if (!raw || raw.length <= 30 || raw.length > 5000) return false;
+            try {
+                const parsed = new URL(raw);
+                if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+                if (['is.gd', 'www.is.gd', 'v.gd', 'www.v.gd', 'bit.ly', 'tinyurl.com', 't.co'].includes(parsed.hostname.toLowerCase())) return false;
+                // 明らかな認証情報・個人情報を含むリンクを外部の短縮サービスへ送らない。
+                const unsafeParams = /^(?:access[_-]?token|id[_-]?token|refresh[_-]?token|api[_-]?key|auth|authorization|password|passwd|secret|session(?:id)?|signature|sig|email|e-mail|booking|reservation|confirmation|ticket|invite[_-]?token|code)$/i;
+                for (const key of parsed.searchParams.keys()) {
+                    if (unsafeParams.test(key)) return false;
+                }
+                if (/(?:access[_-]?token|id[_-]?token|password|sessionid)=/i.test(parsed.hash)) return false;
+                if (parsed.username || parsed.password) return false;
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function collectExportUrls(text) {
+            const urls = [];
+            const seen = new Set();
+            for (const match of text.matchAll(/^\s*└ URL:\s*([^\r\n]+)$/gm)) {
+                const url = match[1].trim();
+                if (isShortenableUrl(url) && !seen.has(url)) {
+                    seen.add(url);
+                    urls.push(url);
+                }
+            }
+            return urls;
+        }
+
+        async function requestShortUrl(originalUrl) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), SHORT_URL_TIMEOUT_MS);
+            try {
+                const endpoint = 'https://is.gd/create.php?format=json&url=' + encodeURIComponent(originalUrl);
+                const response = await fetch(endpoint, {
+                    method: 'GET',
+                    mode: 'cors',
+                    credentials: 'omit',
+                    signal: controller.signal
+                });
+                if (!response.ok) throw new Error('URL短縮サービス HTTP ' + response.status);
+                const data = await response.json();
+                if (data && data.errorcode) throw new Error(data.errormessage || '短縮サービスのエラー');
+                if (!data || typeof data.shorturl !== 'string') throw new Error('短縮URLが返されませんでした');
+                const parsed = new URL(data.shorturl);
+                if (parsed.protocol !== 'https:' || parsed.hostname !== 'is.gd') throw new Error('短縮URLの形式が正しくありません');
+                return parsed.href.length < originalUrl.length ? parsed.href : originalUrl;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        async function makeShortenedExportText(originalText) {
+            const urls = collectExportUrls(originalText);
+            if (!urls.length) return { text: originalText, shortened: 0, failures: 0, skipped: true };
+
+            const mapping = new Map();
+            const uncached = urls.filter(url => {
+                const cached = shortUrlCache[url];
+                if (typeof cached === 'string' && cached.startsWith('https://is.gd/') && cached.length < url.length) {
+                    mapping.set(url, cached);
+                    return false;
+                }
+                return true;
+            });
+
+            if (uncached.length) {
+                let consent = false;
+                try { consent = localStorage.getItem(SHORT_URL_CONSENT_KEY) === 'yes'; } catch (_) {}
+                if (!consent) {
+                    consent = confirm('URL短縮のため、入力したURLを外部サービス「is.gd」に送信します。\n予約確認用など、個人情報や認証情報を含むURLは短縮せず元のURLで出力します。\n送信に同意しますか？');
+                    if (!consent) {
+                        document.getElementById('shortenUrls').checked = false;
+                        return { text: originalText, shortened: 0, failures: 0, declined: true };
+                    }
+                    try { localStorage.setItem(SHORT_URL_CONSENT_KEY, 'yes'); } catch (_) {}
+                }
+            }
+
+            let failures = 0;
+            // 同一URLの重複リクエストを避け、過剰なAPI同時接続もしない。
+            for (let i = 0; i < uncached.length; i++) {
+                const url = uncached[i];
+                setExportStatus(`URLを短縮中… (${i + 1}/${uncached.length}件)`);
+                try {
+                    const shortened = await requestShortUrl(url);
+                    mapping.set(url, shortened);
+                    if (shortened !== url) cacheShortUrl(url, shortened);
+                } catch (error) {
+                    console.warn('URL短縮に失敗。元URLを使用します:', error);
+                    failures += uncached.length - i;
+                    // 接続・制限エラーの連続発生を避け、残りは元URLで出力する。
+                    break;
+                }
+            }
+
+            const shortened = [...mapping].filter(([original, replacement]) => original !== replacement).length;
+            const text = originalText.replace(/^(\s*└ URL:\s*)([^\r\n]+)$/gm, (line, prefix, raw) => {
+                const url = raw.trim();
+                return prefix + (mapping.get(url) || url);
+            });
+            return { text, shortened, failures, skipped: false };
+        }
+
+        function copyTextLegacy(text) {
+            const textarea = document.createElement('textarea');
+            textarea.value = text;
+            textarea.setAttribute('readonly', '');
+            textarea.style.position = 'fixed';
+            textarea.style.top = '0';
+            textarea.style.left = '-9999px';
+            document.body.appendChild(textarea);
+            textarea.focus();
+            textarea.select();
+            try { return document.execCommand('copy') === true; }
+            catch (_) { return false; }
+            finally { textarea.remove(); }
+        }
+
+        async function copyExportText(text) {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                try {
+                    await navigator.clipboard.writeText(text);
+                    return true;
+                } catch (_) { /* 権限がない場合は従来方式を試す */ }
+            }
+            return copyTextLegacy(text);
+        }
+
+        async function executeExport() {
+            if (exportInProgress) return;
             const action = document.getElementById('exportAction').value;
             const data = generateExportText();
             if (!data) return;
-
-            if (action === 'download') {
-                const blob = new Blob([data.text], { type: 'text/plain;charset=utf-8' });
-                const a = document.createElement('a');
-                a.href = URL.createObjectURL(blob);
-                a.download = data.filename;
-                a.click();
-                URL.revokeObjectURL(a.href);
-            } else if (action === 'copy') {
-                const textarea = document.createElement('textarea');
-                textarea.value = data.text;
-                textarea.style.position = 'fixed';
-                textarea.style.opacity = '0';
-                document.body.appendChild(textarea);
-                textarea.select();
-                try {
-                    document.execCommand('copy');
-                    alert("クリップボードにコピーしました！");
-                } catch (err) {
-                    alert("コピーに失敗しました。");
+            const button = document.getElementById('executeExportBtn');
+            exportInProgress = true;
+            button.disabled = true;
+            button.textContent = '処理中…';
+            setExportStatus('');
+            try {
+                let exportText = data.text;
+                let info = null;
+                if (document.getElementById('shortenUrls').checked) {
+                    info = await makeShortenedExportText(exportText);
+                    exportText = info.text;
                 }
-                document.body.removeChild(textarea);
+                if (action === 'download') {
+                    const blob = new Blob([exportText], { type: 'text/plain;charset=utf-8' });
+                    const href = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = href;
+                    a.download = data.filename;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    setTimeout(() => URL.revokeObjectURL(href), 1500);
+                } else if (action === 'copy') {
+                    const success = await copyExportText(exportText);
+                    if (!success) {
+                        setExportStatus('コピーできませんでした。ブラウザのクリップボード許可をご確認ください。');
+                        alert('コピーに失敗しました。ブラウザのクリップボード許可をご確認ください。');
+                        return;
+                    }
+                }
+                const completed = action === 'download' ? 'テキストファイルを保存しました。' : 'クリップボードにコピーしました。';
+                let note = '';
+                if (info?.declined) note = ' URL短縮は行わず、元のURLを使用しました。';
+                else if (info && !info.skipped) note = ` ${info.shortened}件のURLを短縮しました。${info.failures ? ` ${info.failures}件は取得できず元のURLを使用しました。` : ''}`;
+                setExportStatus(completed + note);
+            } catch (error) {
+                console.error('コピー・保存中にエラーが発生しました:', error);
+                setExportStatus('出力処理に失敗しました。再度お試しください。');
+                alert('出力処理に失敗しました。再度お試しください。');
+            } finally {
+                exportInProgress = false;
+                button.disabled = false;
+                button.textContent = '実行';
             }
         }
 

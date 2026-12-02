@@ -102,12 +102,19 @@
             <button onclick="addCandidate()">＋ 候補を追加</button>
             <button class="btn-import" onclick="openImportModal()">📥 読込</button>
             
-            <div class="export-group">
-                <select id="exportAction">
-                    <option value="download">💾 保存</option>
-                    <option value="copy">📋 コピー</option>
-                </select>
-                <button class="btn-save" onclick="executeExport()">実行</button>
+            <div class="export-group" aria-label="コピー・保存の設定">
+                <label class="shorten-option" for="shortenUrls" title="コピー・保存時に30文字を超えるURLを短縮します。短縮URLの作成にはis.gdを使用します。">
+                    <input id="shortenUrls" type="checkbox" checked>
+                    <span>URLを短縮する</span>
+                </label>
+                <div class="export-controls">
+                    <select id="exportAction" aria-label="実行方法">
+                        <option value="download">💾 保存</option>
+                        <option value="copy">📋 コピー</option>
+                    </select>
+                    <button class="btn-save" id="executeExportBtn" type="button" onclick="executeExport()">実行</button>
+                </div>
+                <span id="exportStatus" class="export-status" aria-live="polite" role="status" hidden></span>
             </div>
         </div>
     </div>
